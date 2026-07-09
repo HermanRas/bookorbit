@@ -1,6 +1,8 @@
 export interface SelectionDetail {
   text: string
   cfi: string | null
+  contentIndex?: number | null
+  range?: Range | null
   popupPosition: { x: number; y: number; showBelow: boolean }
 }
 
@@ -44,9 +46,16 @@ export function useFoliateSelection(getView: () => unknown) {
       } | null
       const contents = view?.renderer?.getContents?.()
       const content = contents?.[0]
-      const selectionCfi = content ? (view?.getCFI?.(content.index, range) ?? null) : null
+      const selectionRange = range.cloneRange()
+      const selectionCfi = content ? (view?.getCFI?.(content.index, selectionRange) ?? null) : null
 
-      onTextSelected?.({ text, cfi: selectionCfi, popupPosition: { x: clampedX, y: popupY, showBelow } })
+      onTextSelected?.({
+        text,
+        cfi: selectionCfi,
+        contentIndex: content?.index ?? null,
+        range: selectionRange,
+        popupPosition: { x: clampedX, y: popupY, showBelow },
+      })
     }, 10)
   }
 

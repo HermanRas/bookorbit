@@ -67,6 +67,11 @@ export interface EpubReaderSettings {
   footerDisplayMode: 0 | 1 | 2;
   // Fixed-layout EPUB spread handling. auto = respect book metadata; none = force one spine item per page.
   fixedLayoutSpread: "auto" | "none";
+  // Text-to-speech (TTS) widget settings, persisted per-book.
+  // ttsVoiceURI = SpeechSynthesisVoice.voiceURI; null = browser default voice.
+  ttsRate: number; // 0.25-2.0
+  ttsVolume: number; // 0-1
+  ttsVoiceURI: string | null;
 }
 
 export interface PdfReaderSettings {
@@ -120,6 +125,9 @@ export const EPUB_READER_DEFAULTS: EpubReaderSettings = {
   overrideBookFormatting: true,
   footerDisplayMode: 0,
   fixedLayoutSpread: "auto",
+  ttsRate: 1.0,
+  ttsVolume: 1.0,
+  ttsVoiceURI: null,
 };
 
 export const PDF_READER_DEFAULTS: PdfReaderSettings = {

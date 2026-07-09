@@ -26,6 +26,9 @@ const EPUB_SETTINGS_SCHEMA = z
     overrideBookFormatting: z.boolean(),
     footerDisplayMode: z.union([z.literal(0), z.literal(1), z.literal(2)]),
     fixedLayoutSpread: z.enum(['auto', 'none']),
+    ttsRate: z.number().min(0.25).max(2),
+    ttsVolume: z.number().min(0).max(1),
+    ttsVoiceURI: z.string().nullable(),
   })
   .strict();
 

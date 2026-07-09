@@ -11,10 +11,12 @@ interface RectLike {
 }
 
 function makeRange(text: string, rect: RectLike): Range {
-  return {
+  const range = {
     toString: () => text,
     getBoundingClientRect: () => rect as DOMRect,
+    cloneRange: () => range,
   } as unknown as Range
+  return range
 }
 
 function makeDoc(options: { selection: Selection | null; iframeRect?: RectLike }): Document {
@@ -52,7 +54,16 @@ describe('useFoliateSelection', () => {
     })
 
     const foliateSelection = useFoliateSelection(getView)
-    const onSelected = vi.fn<(detail: { text: string; cfi: string | null; popupPosition: { x: number; y: number; showBelow: boolean } }) => void>()
+    const onSelected =
+      vi.fn<
+        (detail: {
+          text: string
+          cfi: string | null
+          contentIndex?: number | null
+          range?: Range | null
+          popupPosition: { x: number; y: number; showBelow: boolean }
+        }) => void
+      >()
     foliateSelection.setHandler(onSelected)
 
     const doc = makeDoc({
@@ -67,6 +78,8 @@ describe('useFoliateSelection', () => {
     expect(onSelected).toHaveBeenCalledWith({
       text: 'picked text',
       cfi: 'epubcfi(/6/2)',
+      contentIndex: 5,
+      range,
       popupPosition: {
         x: 100,
         y: 130,

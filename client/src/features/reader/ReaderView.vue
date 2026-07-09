@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch, type Ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 import { useFoliate, type RelocateDetail } from './epub/composables/useFoliate'
@@ -34,11 +34,13 @@ import KeyboardShortcutsModal from './epub/components/KeyboardShortcutsModal.vue
 import PdfV4ReaderView from './pdf-v4/PdfV4ReaderView.vue'
 import CbzReaderView from './cbz/CbzReaderView.vue'
 import AudiobookReaderView from './audiobook/AudiobookReaderView.vue'
+import TtsWidget from './shared/components/TtsWidget.vue'
 import type { ReaderState } from './epub/composables/useReaderState'
 import type { FoliateLocationContext, FoliateRenderer } from './epub/composables/useFoliate'
 import type { EpubReaderSettings } from '@bookorbit/types'
 import { findMatchingCfiRange } from './epub/utils'
 import { getFormatGroup } from '@bookorbit/types'
+import { useTtsStore } from '@/stores/tts'
 
 const route = useRoute()
 const router = useRouter()
@@ -122,6 +124,20 @@ const { results: searchResults, isSearching, search: doSearch, clear: clearSearc
 
 const selection = useReaderSelection()
 const { isSidebarPinned, toggleSidebarPinned, shouldCloseAfterNavigation } = useReaderSidebarPin(fileId)
+
+// Store the range of the text currently being spoken (persists across speech end)
+// so we can find the next paragraph even after selection popup is dismissed
+const currentSpeakingRange = ref<Range | null>(null)
+const currentSpeakingContentIndex = ref<number | null>(null)
+
+// Holds the Ref returned by useFoliate() so getNextSelection (declared above the useFoliate() call) can
+// read its current .value without a forward-reference error. Plain variable (not ref()) since Vue's
+// ref() type-level unwrapping collapses a nested Ref<unknown>, which we need to keep intact here.
+type FoliateViewHandle = { getCFI?: (index: number, range: Range) => string | null }
+let foliateViewRef: Ref<unknown> | null = null
+function getFoliateView(): FoliateViewHandle | null {
+  return (foliateViewRef?.value as FoliateViewHandle | undefined) ?? null
+}
 
 function closeAnyPanel() {
   if (showSearch.value) {
@@ -208,6 +224,171 @@ function handleTranslate() {
   showTranslation.value = true
 }
 
+const tts = useTtsStore()
+
+function isParagraphElement(node: Node | null): node is HTMLElement {
+  if (!node || node.nodeType !== Node.ELEMENT_NODE) return false
+  const tagName = (node as HTMLElement).tagName.toUpperCase()
+  return /^(P|DIV|LI|SECTION|ARTICLE|BLOCKQUOTE|HEADER|FOOTER|ASIDE|H[1-6])$/.test(tagName)
+}
+
+function findParagraphAncestor(node: Node | null): HTMLElement | null {
+  let current: Node | null = node
+  while (current && current.nodeType !== Node.ELEMENT_NODE) {
+    current = current.parentNode
+  }
+  while (current && !isParagraphElement(current)) {
+    current = current.parentNode
+  }
+  return current as HTMLElement | null
+}
+
+function findNextParagraphElement(start: HTMLElement | null): HTMLElement | null {
+  if (!start) return null
+  const doc = start.ownerDocument
+  if (!doc) return null
+  const root = doc.body ?? doc.documentElement ?? doc
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, {
+    acceptNode(node) {
+      if (node === start) return NodeFilter.FILTER_REJECT
+      if (isParagraphElement(node as HTMLElement) && (node as HTMLElement).textContent?.trim()) {
+        return NodeFilter.FILTER_ACCEPT
+      }
+      return NodeFilter.FILTER_SKIP
+    },
+  })
+  walker.currentNode = start
+  return walker.nextNode() as HTMLElement | null
+}
+
+function computePopupPositionFromRange(range: Range): { x: number; y: number; showBelow: boolean } {
+  const rect = range.getBoundingClientRect()
+  const midX = rect.left + rect.width / 2
+  const popupX = Math.max(100, Math.min(midX, window.innerWidth - 150))
+  const showBelow = rect.top < 120
+  const popupY = showBelow ? rect.bottom + 10 : rect.top - 50
+  return { x: popupX, y: popupY, showBelow }
+}
+
+function getNextSelection(): { text: string; cfi: string | null; contentIndex: number | null; range: Range | null } | null {
+  const currentRange = selection.range.value || currentSpeakingRange.value
+  if (!currentRange) {
+    return null
+  }
+
+  const startParagraph = findParagraphAncestor(currentRange.endContainer)
+  if (!startParagraph) {
+    // If we can't find a paragraph from the range, try to use the common ancestor container itself
+    // and check if it's a block element we can work with
+    const container = currentRange.commonAncestorContainer as HTMLElement
+    if (container && container.nodeType === Node.ELEMENT_NODE && container.textContent?.trim()) {
+      const nextParagraph = findNextParagraphElement(container)
+      if (nextParagraph && nextParagraph.textContent?.trim()) {
+        const doc = currentRange.endContainer.ownerDocument
+        const nextRange = doc!.createRange()
+        nextRange.selectNodeContents(nextParagraph)
+        const contentIndex = selection.contentIndex.value ?? currentSpeakingContentIndex.value
+        const view = getFoliateView()
+        const nextCfi = contentIndex !== null && view ? view.getCFI?.(contentIndex, nextRange) ?? null : null
+        return {
+          text: nextRange.toString().trim(),
+          cfi: nextCfi,
+          contentIndex,
+          range: nextRange,
+        }
+      }
+    }
+    return null
+  }
+
+  const nextParagraph = findNextParagraphElement(startParagraph)
+  if (!nextParagraph || !nextParagraph.textContent?.trim()) {
+    return null
+  }
+
+  const doc = currentRange.endContainer.ownerDocument
+  if (!doc) {
+    return null
+  }
+
+  const nextRange = doc.createRange()
+  nextRange.selectNodeContents(nextParagraph)
+
+  const contentIndex = selection.contentIndex.value ?? currentSpeakingContentIndex.value
+  const view = getFoliateView()
+  const nextCfi = contentIndex !== null && view ? view.getCFI?.(contentIndex, nextRange) ?? null : null
+  return {
+    text: nextRange.toString().trim(),
+    cfi: nextCfi,
+    contentIndex,
+    range: nextRange,
+  }
+}
+
+function advanceToNextParagraph(): void {
+  const nextSelection = getNextSelection()
+  if (!nextSelection) {
+    return
+  }
+
+  const popupPosition = nextSelection.range
+    ? computePopupPositionFromRange(nextSelection.range)
+    : { x: selection.position.value.x, y: selection.position.value.y, showBelow: selection.showBelow.value }
+  selection.show({
+    text: nextSelection.text,
+    cfi: nextSelection.cfi,
+    contentIndex: nextSelection.contentIndex,
+    range: nextSelection.range,
+    popupPosition,
+  })
+
+  // Highlight the text in the document by setting the DOM selection
+  if (nextSelection.range) {
+    try {
+      const doc = nextSelection.range.commonAncestorContainer.ownerDocument
+      if (doc && doc.defaultView) {
+        const sel = doc.defaultView.getSelection()
+        if (sel) {
+          sel.removeAllRanges()
+          sel.addRange(nextSelection.range.cloneRange())
+        }
+      }
+    } catch {
+      // Ignore: highlighting is a best-effort visual aid, not required for TTS playback.
+    }
+  }
+
+  tts.start(nextSelection.text)
+  tts.show()
+}
+
+function handleSpeak() {
+  const text = selection.text.value
+  if (!text) return
+
+  // Store the current range BEFORE dismissing, so advanceToNextParagraph() can use it later
+  currentSpeakingRange.value = selection.range.value
+  currentSpeakingContentIndex.value = selection.contentIndex.value
+
+  tts.start(text)
+  tts.show()
+  selection.dismiss()
+}
+
+function persistTtsSettings(patch: { ttsRate?: number; ttsVolume?: number; ttsVoiceURI?: string | null }) {
+  bookSettings.updateBookSettings(patch)
+}
+
+// Stop TTS and hide the widget whenever this reader unmounts. Registered at the setup
+// scope (not inside onMounted) because Vue lifecycle hooks must be set up synchronously.
+onBeforeUnmount(() => {
+  tts.stop()
+  tts.hide()
+  tts.setOnSpeechEnd(null)
+  currentSpeakingRange.value = null
+  currentSpeakingContentIndex.value = null
+})
+
 function onRelocateHandler(detail: RelocateDetail) {
   progress.onRelocate(detail)
   onActivity()
@@ -250,6 +431,9 @@ const {
   bookLanguage,
   isFixedLayout,
 } = useFoliate(() => containerRef.value, onRelocateHandler, onApplyStylesHandler, onMiddleTapHandler)
+
+// Populate foliateViewRef so getNextSelection can access it
+foliateViewRef = foliateView
 
 const { handleHighlight, handleOpenNoteDialog, handleSaveNote } = useReaderAnnotationActions({
   bookId,
@@ -298,6 +482,14 @@ onMounted(async () => {
   } else {
     shouldApplyStyles.value = false
   }
+
+  // Seed the TTS store with persisted settings (rate / volume / voice).
+  tts.setRate(effective.ttsRate)
+  tts.setVolume(effective.ttsVolume)
+  if (effective.ttsVoiceURI !== undefined) tts.setVoiceURI(effective.ttsVoiceURI)
+  tts.setOnSpeechEnd(() => {
+    void advanceToNextParagraph()
+  })
 
   const hadProgress = progress.percentage.value > 0
   await open(bookId, fileId, fileFormat, progress.cfi.value, hadProgress ? progress.percentage.value / 100 : undefined, {
@@ -675,6 +867,7 @@ watch(
       @copy="selection.dismiss()"
       @highlight="handleHighlight"
       @search="() => openSearchWithText(selection.text.value)"
+      @speak="handleSpeak"
       @translate="handleTranslate"
       @define="handleDefine"
       @note="handleOpenNoteDialog"
@@ -700,6 +893,8 @@ watch(
     <TranslationSheet v-if="showTranslation && isMobile" :text="translationText" @close="showTranslation = false" />
 
     <KeyboardShortcutsModal v-if="showHelpModal" @close="showHelpModal = false" />
+
+    <TtsWidget :on-settings-change="persistTtsSettings" />
   </div>
 </template>
 
